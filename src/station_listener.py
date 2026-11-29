@@ -33,6 +33,11 @@ except ImportError:
     HAS_OPENCV = False
 
 from src.inf_erence.predictor import QualityPredictor
+from src.servo_deflector import (
+    DeflectorController,
+    add_servo_cli_args,
+    build_deflector_from_args,
+)
 from src.inf_erence.oranges import (
     EXPECTED_PHOTOS_PER_ORANGE,
     build_orange_payload,
@@ -355,6 +360,7 @@ class StationListener:
         photo_timeout_sec: float = DEFAULT_PHOTO_TIMEOUT_SEC,
         e5_client: Optional[E5Client] = None,
         e5_async: bool = False,
+        deflector: Optional[DeflectorController] = None,
     ):
         self.predictor = predictor
         self.e5_client = e5_client if (e5_client is not None and e5_client.enabled) else None
@@ -363,6 +369,7 @@ class StationListener:
         self.poll_interval = poll_interval_sec
         self.expected_photos = expected_photos
         self.photo_timeout_sec = photo_timeout_sec
+        self.deflector = deflector
         self.running = False
         self.processed_count = 0
         # Momento en que el servicio vio por primera vez cada naranja en la bandeja.
@@ -461,6 +468,12 @@ class StationListener:
             self.communicator.remove_photos(paths)
             self.communicator.remove_photos([self.communicator.orange_manifest_path(uid, orange_number)])
             if "error" not in payload:
+                # Reaccionar una sola vez por naranja usando la calificación final promediada
+                if self.deflector is not None:
+                    payload["servo_action"] = self.deflector.evaluate_prediction(
+                        predicted_class=orange_res["predicted_class"],
+                        confidence=orange_res["confidence"],
+                    )
                 self._send_to_e5(
                     payload, payload["id_lote"], payload["id_fruta"],
                     orange_res["predicted_class"], orange_res["confidence"],
@@ -514,6 +527,11 @@ class StationListener:
         # 4. Escribir resultado en /dev/shm y emitir ACK
         self.communicator.write_result_from_station2(result_payload)
         self.processed_count += 1
+        if self.deflector is not None:
+            result_payload["servo_action"] = self.deflector.evaluate_prediction(
+                predicted_class=pred_res["predicted_class"],
+                confidence=pred_res["confidence"],
+            )
         self._send_to_e5(
             result_payload, manifest["id_lote"], manifest["id_fruta"],
             pred_res["predicted_class"], pred_res["confidence"],
@@ -573,6 +591,8 @@ class StationListener:
             print("\n[INFO] Detención del servicio solicitada por el usuario.")
         finally:
             self.running = False
+            if self.deflector is not None:
+                self.deflector.close()
             if self.e5_sender is not None:
                 self.e5_sender.flush(timeout_sec=10.0)
             print(f"[INFO] Servicio finalizado. Total de frutas analizadas: {self.processed_count}")
@@ -695,6 +715,7 @@ def main():
     parser.add_argument("--no-e5", action="store_true", help="No enviar resultados a Estación 5")
     parser.add_argument("--e5-timeout", type=float, default=3.0, help="Timeout HTTP hacia E5 (s)")
     parser.add_argument("--e5-retries", type=int, default=3, help="Reintentos ante error de red hacia E5")
+    add_servo_cli_args(parser, enabled_by_default=True)
     args = parser.parse_args()
 
     if args.benchmark:
@@ -723,6 +744,8 @@ def main():
         num_threads=args.threads,
     )
 
+    deflector = build_deflector_from_args(args, enabled_by_default=True)
+
     listener = StationListener(
         predictor=predictor,
         shm_dir=args.shm_dir,
@@ -735,6 +758,7 @@ def main():
             enabled=not args.no_e5,
         ),
         e5_async=True,
+        deflector=deflector,
     )
 
     max_events = 1 if args.once else None

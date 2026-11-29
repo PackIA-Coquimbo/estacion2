@@ -63,6 +63,12 @@ from src.e5_client import (
     build_e2_payload,
     map_prediction_to_e2_datos,
 )
+from src.servo_deflector import (
+    DeflectorController,
+    StreamRejectDebouncer,
+    add_servo_cli_args,
+    build_deflector_from_args,
+)
 
 __all__ = [
     "DEFAULT_CLASSES", "CLASS_COLORS_BGR",
@@ -137,6 +143,7 @@ def run_camera_stream(
     width: int = 640,
     height: int = 480,
     fps: int = 30,
+    deflector: Optional[DeflectorController] = None,
 ) -> None:
     """
     Ejecuta el bucle de inferencia en tiempo real sobre flujo de video asíncrono (Fase 3).
@@ -177,6 +184,14 @@ def run_camera_stream(
     t_start = time.perf_counter()
     last_stat_time = t_start
     stat_interval = 1.0  # Reporte de métricas cada 1 segundo en consola
+    debouncer = (
+        StreamRejectDebouncer(
+            min_confidence=max(0.65, deflector.config.min_confidence),
+            reject_classes=deflector.config.reject_classes,
+        )
+        if deflector is not None
+        else None
+    )
 
     try:
         while True:
@@ -187,6 +202,10 @@ def run_camera_stream(
 
             frames_processed += 1
             result, annotated = predictor.predict_cv2(frame)
+
+            if deflector is not None and debouncer is not None:
+                if debouncer.should_trigger(result["predicted_class"], result["confidence"]):
+                    deflector.trigger_reject()
 
             now = time.perf_counter()
 
@@ -216,6 +235,8 @@ def run_camera_stream(
         print("\n[INFO] Detención solicitada por el usuario (KeyboardInterrupt).")
     finally:
         reader.stop()
+        if deflector is not None:
+            deflector.close()
         if not headless and HAS_OPENCV:
             cv2.destroyAllWindows()
 
@@ -271,6 +292,7 @@ def main():
     parser.add_argument("--fruta", type=str, default=None, help="ID de fruta E1 para formato v3 de E5 (ej. M-0001)")
     parser.add_argument("--e5-url", type=str, default=DEFAULT_E5_BASE_URL, help="URL base de la API de E5")
     parser.add_argument("--send-e5", action="store_true", help="Envía la lectura a POST /api/v1/ingest/e2 (requiere --lote y --fruta)")
+    add_servo_cli_args(parser, enabled_by_default=False)
     args = parser.parse_args()
 
     if args.benchmark:
@@ -330,28 +352,37 @@ def main():
                 "'python -m pip install opencv-python' y vuelve a ejecutar."
             )
         results = classify_oranges(predictor, image_paths, expected_photos=args.expected_photos)
-        for res in results:
-            conf = res["confidence_percent"] / 100.0
-            res.update(map_prediction_to_e2_datos(predicted_class=res["predicted_class"], confidence=conf))
-            # Con una sola naranja, --lote/--fruta definen los IDs de E5; si no, se usan uid y orange_id
-            res["id_lote"] = args.lote or res["uid"]
-            res["id_fruta"] = args.fruta if (args.fruta and len(results) == 1) else res["orange_id"]
-            if args.send_e5:
-                e5_payload = build_e2_payload(
-                    id_lote=res["id_lote"],
-                    id_fruta=res["id_fruta"],
-                    predicted_class=res["predicted_class"],
-                    confidence=conf,
-                )
-                res["e5_sync"] = E5Client(base_url=args.e5_url).send_e2_ingest(e5_payload)
-                if not args.json:
-                    print(f"[E5] {res['id_fruta']}: {res['e5_sync']}")
-        if args.json:
-            print(json.dumps(results, indent=2))
-        elif results:
-            print_orange_results(results)
-        else:
-            print("No se pudo calificar ninguna naranja.", file=sys.stderr)
+        deflector = build_deflector_from_args(args, enabled_by_default=False, verbose=not args.json)
+        try:
+            for res in results:
+                conf = res["confidence_percent"] / 100.0
+                res.update(map_prediction_to_e2_datos(predicted_class=res["predicted_class"], confidence=conf))
+                # Con una sola naranja, --lote/--fruta definen los IDs de E5; si no, se usan uid y orange_id
+                res["id_lote"] = args.lote or res["uid"]
+                res["id_fruta"] = args.fruta if (args.fruta and len(results) == 1) else res["orange_id"]
+                if deflector is not None:
+                    res["servo_action"] = deflector.evaluate_prediction(res["predicted_class"], conf)
+                    if res["servo_action"]["triggered"]:
+                        deflector.wait_idle(timeout=deflector.config.hold_sec + deflector.config.settle_sec + 1.0)
+                if args.send_e5:
+                    e5_payload = build_e2_payload(
+                        id_lote=res["id_lote"],
+                        id_fruta=res["id_fruta"],
+                        predicted_class=res["predicted_class"],
+                        confidence=conf,
+                    )
+                    res["e5_sync"] = E5Client(base_url=args.e5_url).send_e2_ingest(e5_payload)
+                    if not args.json:
+                        print(f"[E5] {res['id_fruta']}: {res['e5_sync']}")
+            if args.json:
+                print(json.dumps(results, indent=2))
+            elif results:
+                print_orange_results(results)
+            else:
+                print("No se pudo calificar ninguna naranja.", file=sys.stderr)
+        finally:
+            if deflector is not None:
+                deflector.close()
         return
 
     if image_paths:
@@ -438,12 +469,14 @@ def main():
         return
 
     if args.webcam is not None or args.picam:
+        deflector = build_deflector_from_args(args, enabled_by_default=False)
         run_camera_stream(
             predictor=predictor,
             camera_source=args.webcam if args.webcam is not None else 0,
             use_picam=args.picam,
             headless=args.headless,
             max_frames=args.max_frames,
+            deflector=deflector,
         )
         return
 
