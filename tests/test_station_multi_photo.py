@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 cv2 = pytest.importorskip("cv2")
 
 from src.inference import DEFAULT_CLASSES, QualityPredictor
+from src.inference import EXPECTED_PHOTOS_PER_ORANGE
 from src.station_listener import StationListener
 
 DARK = np.full((48, 64, 3), 40, np.uint8)
@@ -42,7 +43,7 @@ def make_listener(tmp_path, timeout=5.0):
     return StationListener(
         predictor=make_stub_predictor(),
         shm_dir=tmp_path,
-        expected_photos=2,
+        expected_photos=EXPECTED_PHOTOS_PER_ORANGE,
         photo_timeout_sec=timeout,
     )
 
@@ -62,19 +63,23 @@ def age_pending(listener: StationListener, seconds: float) -> None:
 def test_complete_orange_is_averaged_and_delivered(tmp_path):
     listener = make_listener(tmp_path)
     comm = listener.communicator
-    comm.send_orange_photos_from_station1("7712323", 1, [BRIGHT, DARK])
+    comm.send_orange_photos_from_station1("7712323", 1, [BRIGHT, DARK, DARK])
 
     results = listener.process_pending_oranges()
 
     assert len(results) == 1
     res = results[0]
     assert res["orange_id"] == "7712323-1"
-    assert res["photos_count"] == 2 and res["complete"] is True
+    assert res["photos_count"] == 3 and res["expected_photos"] == 3 and res["complete"] is True
     assert res["photos_agree"] is False
+    # Promedio de las 3 fotos: (0.7+0.1+0.1)/3, (0.2*3)/3, (0.1+0.7+0.7)/3
+    assert res["predicted_class"] == "mal_estado"
     assert res["probabilities"] == pytest.approx(
-        {"buen_estado": 0.4, "marginalmente_buena": 0.2, "mal_estado": 0.4}
+        {"buen_estado": 0.3, "marginalmente_buena": 0.2, "mal_estado": 0.5}, abs=1e-4
     )
-    assert [p["image_name"] for p in res["photos"]] == ["7712323-1.1.jpg", "7712323-1.2.jpg"]
+    assert [p["image_name"] for p in res["photos"]] == [
+        "7712323-1.1.jpg", "7712323-1.2.jpg", "7712323-1.3.jpg"
+    ]
     assert list(comm.inbox_dir.iterdir()) == []
 
     delivered = comm.wait_for_orange_result_in_station1("7712323-1", timeout_sec=0.5)
@@ -99,6 +104,15 @@ def test_incomplete_orange_waits_then_is_graded_after_timeout(tmp_path):
     assert results[0]["complete"] is False
 
 
+def test_two_of_three_photos_waits_for_third(tmp_path):
+    listener = make_listener(tmp_path, timeout=5.0)
+    comm = listener.communicator
+    comm.send_orange_photos_from_station1("7712323", 5, [BRIGHT, BRIGHT])
+
+    assert listener.process_pending_oranges() == []
+    assert len(list(comm.inbox_dir.iterdir())) == 2
+
+
 def test_copied_photo_with_old_date_still_waits_for_second_photo(tmp_path):
     # Copy-Item / scp -p conservan la fecha original: la naranja no debe darse por vencida
     listener = make_listener(tmp_path, timeout=5.0)
@@ -108,17 +122,17 @@ def test_copied_photo_with_old_date_still_waits_for_second_photo(tmp_path):
 
     assert listener.process_pending_oranges() == []
 
-    comm.send_orange_photos_from_station1("7712323", 1, [BRIGHT, DARK])
+    comm.send_orange_photos_from_station1("7712323", 1, [BRIGHT, DARK, DARK])
     results = listener.process_pending_oranges()
-    assert len(results) == 1 and results[0]["photos_count"] == 2
+    assert len(results) == 1 and results[0]["photos_count"] == 3
     assert listener._first_seen == {}
 
 
 def test_multiple_oranges_and_tmp_files(tmp_path):
     listener = make_listener(tmp_path)
     comm = listener.communicator
-    comm.send_orange_photos_from_station1("7712323", 1, [BRIGHT, BRIGHT])
-    comm.send_orange_photos_from_station1("7712323", 2, [DARK, DARK])
+    comm.send_orange_photos_from_station1("7712323", 1, [BRIGHT, BRIGHT, BRIGHT])
+    comm.send_orange_photos_from_station1("7712323", 2, [DARK, DARK, DARK])
     # Foto en plena escritura: no debe contarse
     (comm.inbox_dir / "7712323-3.1.jpg.tmp").write_bytes(b"parcial")
 

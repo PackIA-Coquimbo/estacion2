@@ -165,7 +165,7 @@ class QualityPredictor:
         photo_names: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """
-        Califica una naranja a partir de varias fotos (p. ej. 2 por naranja).
+        Califica una naranja a partir de varias fotos (p. ej. 3 por naranja).
         Promedia las probabilidades de todas las fotos y entrega la clase final
         con su confianza promedio, junto al detalle de cada foto.
         """

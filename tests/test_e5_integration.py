@@ -220,7 +220,7 @@ class TestE5Integration(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_orange_two_photos_sends_e5_with_manifest(self):
+    def test_orange_three_photos_sends_e5_with_manifest(self):
         try:
             import numpy as np
             import cv2  # noqa: F401
@@ -242,7 +242,7 @@ class TestE5Integration(unittest.TestCase):
                 listener = StationListener(predictor=predictor, shm_dir=tmpdir, e5_client=client)
                 frame = np.zeros((48, 64, 3), dtype=np.uint8)
                 listener.communicator.send_orange_photos_from_station1(
-                    "7712323", 1, [frame, frame], id_lote="LOTE-2026-11-A", id_fruta="M-0001"
+                    "7712323", 1, [frame, frame, frame], id_lote="LOTE-2026-11-A", id_fruta="M-0001"
                 )
                 results = listener.process_pending_oranges()
 

@@ -15,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.inference import (
     DEFAULT_CLASSES,
+    EXPECTED_PHOTOS_PER_ORANGE,
     QualityPredictor,
     aggregate_probabilities,
     classify_oranges,
@@ -103,6 +104,41 @@ def test_predict_orange_returns_average_and_per_photo_detail():
     assert [p["image_name"] for p in res["photos"]] == ["x-1.1.jpg", "x-1.2.jpg"]
     assert res["photos"][0]["confidence_percent"] == pytest.approx(70.0)
     assert res["latency_ms"] == pytest.approx(6.0)
+
+
+def test_predict_orange_averages_three_photos():
+    predictor = make_stub_predictor({
+        10: [0.9, 0.05, 0.05], 20: [0.2, 0.7, 0.1], 30: [0.1, 0.6, 0.3],
+    })
+    frames = [np.full((4, 4, 3), v, np.uint8) for v in (10, 20, 30)]
+
+    res = predictor.predict_orange(frames, photo_names=["x-1.1.jpg", "x-1.2.jpg", "x-1.3.jpg"])
+
+    # (0.9+0.2+0.1)/3=0.4 ; (0.05+0.7+0.6)/3=0.45 ; (0.05+0.1+0.3)/3=0.15
+    assert res["predicted_class"] == "marginalmente_buena"
+    assert res["confidence_percent"] == pytest.approx(45.0)
+    assert res["probabilities"] == pytest.approx(
+        {"buen_estado": 0.4, "marginalmente_buena": 0.45, "mal_estado": 0.15}
+    )
+    assert res["photos_count"] == 3
+    assert res["photos_agree"] is False
+
+
+def test_expected_photos_default_is_three():
+    assert EXPECTED_PHOTOS_PER_ORANGE == 3
+
+
+def test_classify_oranges_three_photos_default(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    predictor = make_stub_predictor({10: [0.8, 0.1, 0.1], 20: [0.6, 0.3, 0.1], 30: [0.1, 0.2, 0.7]})
+    for photo, value in [(1, 10), (2, 20), (3, 30)]:
+        cv2.imwrite(str(tmp_path / f"7712323-1.{photo}.png"), np.full((8, 8, 3), value, np.uint8))
+
+    (res,) = classify_oranges(predictor, sorted(tmp_path.iterdir()))
+
+    assert res["photos_count"] == 3 and res["expected_photos"] == 3 and res["complete"] is True
+    assert res["predicted_class"] == "buen_estado"   # (0.8+0.6+0.1)/3 = 0.5
+    assert res["confidence_percent"] == pytest.approx(50.0)
 
 
 def test_classify_oranges_from_files(tmp_path):
