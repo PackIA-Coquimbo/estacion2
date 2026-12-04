@@ -277,7 +277,7 @@ def main():
              "se agrupan por naranja y se promedia la calificación de sus fotos.",
     )
     parser.add_argument("--dir", type=str, default=None, help="Carpeta con fotos <uid>-<naranja>.<foto> a calificar por naranja")
-    parser.add_argument("--expected-photos", type=int, default=EXPECTED_PHOTOS_PER_ORANGE, help="Fotos esperadas por naranja (por defecto 2)")
+    parser.add_argument("--expected-photos", type=int, default=EXPECTED_PHOTOS_PER_ORANGE, help="Fotos esperadas por naranja (por defecto 3)")
     parser.add_argument("--json", action="store_true", help="Retorna la salida exclusivamente en formato JSON estándar")
     parser.add_argument("--webcam", type=int, default=None, help="Índice de cámara para inferencia en vivo")
     parser.add_argument("--picam", action="store_true", help="Usa la cámara CSI oficial de Raspberry Pi (Picamera2)")

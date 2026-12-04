@@ -698,7 +698,7 @@ def main():
         "--expected-photos",
         type=int,
         default=EXPECTED_PHOTOS_PER_ORANGE,
-        help="Fotos esperadas por naranja antes de calificarla (por defecto 2)",
+        help="Fotos esperadas por naranja antes de calificarla (por defecto 3)",
     )
     parser.add_argument(
         "--photo-timeout",

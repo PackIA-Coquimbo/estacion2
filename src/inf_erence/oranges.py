@@ -28,7 +28,7 @@ except ImportError:
 
 
 # Convención de nombres de las fotos que entrega la Estación 1 (varias fotos por naranja):
-#   <uid>-<n_naranja>.<n_foto>[.ext]   ej: 7712323-1.1.jpg, 7712323-1.2.jpg, 7712323-2.1.jpg
+#   <uid>-<n_naranja>.<n_foto>[.ext]   ej: 7712323-1.1.jpg, 7712323-1.2.jpg, 7712323-1.3.jpg
 # Escritura (sin extensión) y lectura deben describir el mismo formato.
 ORANGE_PHOTO_NAME_FORMAT = "{uid}-{orange}.{photo}"
 ORANGE_PHOTO_PATTERN = re.compile(r"^(?P<uid>.+)-(?P<orange>\d+)\.(?P<photo>\d+)$")
@@ -38,7 +38,7 @@ ORANGE_ID_FORMAT = "{uid}-{orange}"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
 
-EXPECTED_PHOTOS_PER_ORANGE = 2
+EXPECTED_PHOTOS_PER_ORANGE = 3
 
 
 
