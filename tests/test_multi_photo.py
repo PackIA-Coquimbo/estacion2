@@ -84,6 +84,32 @@ def test_aggregate_probabilities_averages_photos():
     assert res["photos_agree"] is False
 
 
+def test_one_bad_photo_over_50_makes_orange_bad():
+    # Promedio favorece buen_estado (0.6), pero la foto 3 tiene P(mal_estado)=0.55
+    res = aggregate_probabilities(
+        [[0.9, 0.1, 0.0], [0.9, 0.1, 0.0], [0.0, 0.45, 0.55]], DEFAULT_CLASSES
+    )
+
+    assert res["predicted_class"] == "mal_estado"
+    assert res["confidence"] == pytest.approx(0.55)
+    assert res["decision_rule"] == "foto_mala"
+    assert res["probabilities"]["buen_estado"] == pytest.approx(0.6)
+
+
+def test_bad_photo_at_exactly_50_does_not_override():
+    res = aggregate_probabilities([[0.5, 0.0, 0.5], [0.9, 0.1, 0.0]], DEFAULT_CLASSES)
+
+    assert res["predicted_class"] == "buen_estado"
+    assert res["decision_rule"] == "promedio"
+
+
+def test_bad_rule_ignored_when_class_missing():
+    res = aggregate_probabilities([[0.2, 0.8]], ["a", "b"])
+
+    assert res["predicted_class"] == "b"
+    assert res["decision_rule"] == "promedio"
+
+
 def test_aggregate_probabilities_rejects_bad_input():
     with pytest.raises(ValueError):
         aggregate_probabilities([], DEFAULT_CLASSES)
@@ -97,8 +123,10 @@ def test_predict_orange_returns_average_and_per_photo_detail():
 
     res = predictor.predict_orange(frames, photo_names=["x-1.1.jpg", "x-1.2.jpg"])
 
+    # Foto 1 tiene P(mal_estado)=0.7 > 0.5: la naranja es mala con la confianza de esa foto
     assert res["predicted_class"] == "mal_estado"
-    assert res["confidence_percent"] == pytest.approx(60.0)
+    assert res["confidence_percent"] == pytest.approx(70.0)
+    assert res["decision_rule"] == "foto_mala"
     assert res["photos_agree"] is True
     assert res["photos_count"] == 2
     assert [p["image_name"] for p in res["photos"]] == ["x-1.1.jpg", "x-1.2.jpg"]
@@ -137,8 +165,10 @@ def test_classify_oranges_three_photos_default(tmp_path):
     (res,) = classify_oranges(predictor, sorted(tmp_path.iterdir()))
 
     assert res["photos_count"] == 3 and res["expected_photos"] == 3 and res["complete"] is True
-    assert res["predicted_class"] == "buen_estado"   # (0.8+0.6+0.1)/3 = 0.5
-    assert res["confidence_percent"] == pytest.approx(50.0)
+    # Promedio daría buen_estado (0.5), pero la foto 3 tiene P(mal_estado)=0.7 > 0.5
+    assert res["predicted_class"] == "mal_estado"
+    assert res["confidence_percent"] == pytest.approx(70.0)
+    assert res["decision_rule"] == "foto_mala"
 
 
 def test_classify_oranges_from_files(tmp_path):

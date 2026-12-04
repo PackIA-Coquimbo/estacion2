@@ -5,7 +5,8 @@ Calificación por naranja a partir de varias fotos
 Contiene en un único lugar:
 - La convención de nombres de las fotos (lectura y escritura).
 - La agrupación de fotos por naranja.
-- El promedio de probabilidades (soft voting) y el JSON de salida por naranja.
+- El promedio de probabilidades (soft voting), la regla de rechazo por foto mala
+  y el JSON de salida por naranja.
 
 Para cambiar el formato de los nombres basta con editar ORANGE_PHOTO_NAME_FORMAT y
 ORANGE_PHOTO_PATTERN (deben describir el mismo formato; lo verifica tests/test_multi_photo.py).
@@ -39,6 +40,11 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
 
 EXPECTED_PHOTOS_PER_ORANGE = 3
+
+# Regla de rechazo por foto: si en CUALQUIER foto la probabilidad de BAD_CLASS supera
+# BAD_PHOTO_THRESHOLD, la naranja se califica como BAD_CLASS aunque el promedio diga otra cosa.
+BAD_CLASS = "mal_estado"
+BAD_PHOTO_THRESHOLD = 0.5
 
 
 
@@ -97,10 +103,18 @@ def group_photos_by_orange(
 def aggregate_probabilities(
     probs_list: Sequence[np.ndarray],
     class_names: Sequence[str],
+    bad_class: str = BAD_CLASS,
+    bad_threshold: float = BAD_PHOTO_THRESHOLD,
 ) -> Dict[str, Any]:
     """
-    Promedia las probabilidades Softmax de varias fotos de una misma naranja
-    (soft voting) y entrega la clase final con su confianza promedio.
+    Califica una naranja a partir de las probabilidades Softmax de sus fotos.
+
+    - Si alguna foto tiene P(bad_class) > bad_threshold, la naranja es `bad_class`
+      y la confianza es la mayor P(bad_class) entre sus fotos (decision_rule="foto_mala").
+    - Si no, se promedian las probabilidades (soft voting) y gana la clase con mayor
+      promedio (decision_rule="promedio").
+
+    `probabilities` siempre entrega el promedio por clase, como referencia.
     """
     if len(probs_list) == 0:
         raise ValueError("Se requiere al menos una distribución de probabilidades.")
@@ -112,9 +126,19 @@ def aggregate_probabilities(
         )
 
     mean_probs = stacked.mean(axis=0)
-    best_idx = int(np.argmax(mean_probs))
-    best_conf = float(mean_probs[best_idx])
     per_photo_classes = {int(i) for i in stacked.argmax(axis=1)}
+
+    bad_idx = list(class_names).index(bad_class) if bad_class in class_names else None
+    bad_photo_conf = float(stacked[:, bad_idx].max()) if bad_idx is not None else 0.0
+
+    if bad_idx is not None and bad_photo_conf > bad_threshold:
+        best_idx = bad_idx
+        best_conf = bad_photo_conf
+        decision_rule = "foto_mala"
+    else:
+        best_idx = int(np.argmax(mean_probs))
+        best_conf = float(mean_probs[best_idx])
+        decision_rule = "promedio"
 
     return {
         "predicted_class": class_names[best_idx],
@@ -124,6 +148,7 @@ def aggregate_probabilities(
             name: round(float(prob), 4) for name, prob in zip(class_names, mean_probs)
         },
         "photos_agree": len(per_photo_classes) == 1,
+        "decision_rule": decision_rule,
     }
 
 
@@ -148,6 +173,7 @@ def build_orange_payload(
         "expected_photos": expected_photos,
         "complete": orange_result["photos_count"] == expected_photos,
         "photos_agree": orange_result["photos_agree"],
+        "decision_rule": orange_result.get("decision_rule", "promedio"),
         "photos": orange_result["photos"],
         "latency_preprocess_ms": orange_result["latency_preprocess_ms"],
         "latency_inference_ms": orange_result["latency_inference_ms"],

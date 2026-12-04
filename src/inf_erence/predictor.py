@@ -187,6 +187,7 @@ class QualityPredictor:
 
             photo_result = aggregate_probabilities([probs], self.class_names)
             photo_result.pop("photos_agree")
+            photo_result.pop("decision_rule")
             if photo_names is not None:
                 photo_result = {"image_name": photo_names[i], **photo_result}
             photos.append(photo_result)
