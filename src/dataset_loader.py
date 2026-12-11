@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Tuple, Dict, List, Optional
 import os
 import random
+import re
 import sys
 
 # Asegurar que la raíz del proyecto esté en el path
@@ -39,6 +40,21 @@ VALID_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}
 # Normalización estándar (ImageNet)
 NORM_MEAN = [0.485, 0.456, 0.406]
 NORM_STD = [0.229, 0.224, 0.225]
+
+# Patrón de prefijo de ráfaga para evitar fuga de datos entre splits
+_BURST_PREFIX_RE = re.compile(r"^(rafaga_\d{8}_\d{6})_")
+
+
+def _extract_group_id(sample_item: object, sample_idx: int) -> str:
+    """
+    Extrae el identificador de ráfaga (ej. 'rafaga_20261210_145922') si el archivo
+    proviene de una captura en ráfaga, o un ID único por muestra en caso contrario.
+    """
+    if isinstance(sample_item, Path):
+        match = _BURST_PREFIX_RE.match(sample_item.name)
+        if match:
+            return match.group(1)
+    return f"__single_{sample_idx}"
 
 
 def get_train_transforms(image_size: int = 224) -> transforms.Compose:
@@ -235,29 +251,51 @@ def create_dataloaders(
     else:
         base_dataset = raw_dataset
 
-    # División Estratificada por Clase
+    # División Estratificada por Clase y Agrupada por Ráfaga (evita data leakage)
     generator = torch.Generator().manual_seed(seed)
     train_indices = []
     val_indices = []
     test_indices = []
 
-    # Agrupar índices por clase
-    class_indices: Dict[int, List[int]] = {idx: [] for idx in range(len(base_dataset.class_names))}
-    for sample_idx, (_, class_idx) in enumerate(base_dataset.samples):
-        class_indices[class_idx].append(sample_idx)
+    # Agrupar índices por clase y dentro de cada clase por grupo (ráfaga o muestra individual)
+    class_groups: Dict[int, Dict[str, List[int]]] = {
+        idx: {} for idx in range(len(base_dataset.class_names))
+    }
+    for sample_idx, (sample_item, class_idx) in enumerate(base_dataset.samples):
+        group_id = _extract_group_id(sample_item, sample_idx)
+        class_groups[class_idx].setdefault(group_id, []).append(sample_idx)
 
-    for class_idx, idxs in class_indices.items():
-        # Mezclar índices de la clase
-        perm = torch.randperm(len(idxs), generator=generator).tolist()
-        shuffled_class_idxs = [idxs[i] for i in perm]
+    for class_idx, groups_dict in class_groups.items():
+        group_keys = list(groups_dict.keys())
+        perm = torch.randperm(len(group_keys), generator=generator).tolist()
+        shuffled_groups = [groups_dict[group_keys[i]] for i in perm]
 
-        n_cls = len(shuffled_class_idxs)
-        n_train = int(n_cls * train_split)
-        n_val = int(n_cls * val_split)
+        n_groups = len(shuffled_groups)
+        if n_groups >= 3:
+            n_val = max(1, round(n_groups * val_split))
+            n_train = max(1, round(n_groups * train_split))
+            if n_train + n_val >= n_groups:
+                n_train = max(1, n_groups - n_val - 1)
+                if n_train + n_val >= n_groups:
+                    n_val = max(1, n_groups - n_train - 1)
 
-        train_indices.extend(shuffled_class_idxs[:n_train])
-        val_indices.extend(shuffled_class_idxs[n_train:n_train + n_val])
-        test_indices.extend(shuffled_class_idxs[n_train + n_val:])
+            for g in shuffled_groups[:n_train]:
+                train_indices.extend(g)
+            for g in shuffled_groups[n_train:n_train + n_val]:
+                val_indices.extend(g)
+            for g in shuffled_groups[n_train + n_val:]:
+                test_indices.extend(g)
+        else:
+            # Fallback por muestra si hay menos de 3 grupos en la clase
+            flat_idxs = [idx for g in shuffled_groups for idx in g]
+            flat_perm = torch.randperm(len(flat_idxs), generator=generator).tolist()
+            shuffled_class_idxs = [flat_idxs[i] for i in flat_perm]
+            n_cls = len(shuffled_class_idxs)
+            n_train = int(n_cls * train_split)
+            n_val = int(n_cls * val_split)
+            train_indices.extend(shuffled_class_idxs[:n_train])
+            val_indices.extend(shuffled_class_idxs[n_train:n_train + n_val])
+            test_indices.extend(shuffled_class_idxs[n_train + n_val:])
 
     # Mezclar los índices globales resultantes
     train_indices = [train_indices[i] for i in torch.randperm(len(train_indices), generator=generator).tolist()]
