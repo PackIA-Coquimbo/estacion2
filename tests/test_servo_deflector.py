@@ -28,8 +28,8 @@ from src.station_listener import StationListener
 class TestServoDeflector(unittest.TestCase):
     def test_default_angles_are_0_rest_and_45_reject(self):
         cfg = ServoConfig()
-        self.assertEqual(cfg.rest_angle, 0.0)
-        self.assertEqual(cfg.reject_angle, 45.0)
+        self.assertEqual(cfg.rest_angle, 180.0)
+        self.assertEqual(cfg.reject_angle, 100.0)
 
     def test_init_centers_and_detaches(self):
         backend = SimulatedServoBackend(pin=18)

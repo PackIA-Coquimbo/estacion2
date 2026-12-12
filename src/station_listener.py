@@ -38,6 +38,7 @@ from src.servo_deflector import (
     add_servo_cli_args,
     build_deflector_from_args,
 )
+from src.servo_timing import add_timing_cli_args, build_timed_deflector
 from src.inf_erence.oranges import (
     EXPECTED_PHOTOS_PER_ORANGE,
     build_orange_payload,
@@ -73,6 +74,10 @@ def get_default_shm_dir() -> Path:
     fallback = Path(tempfile.gettempdir()) / "estacion_shm"
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
+
+
+# Si la fecha de la foto es más de esto anterior a cuando el servicio la vio, no se usa
+MAX_PHOTO_MTIME_SKEW_SEC = 2.0
 
 
 class StationCommunicator:
@@ -376,6 +381,27 @@ class StationListener:
         # No se usa la fecha de modificación de los archivos: una copia (Copy-Item,
         # scp -p, rsync -a) conserva la fecha original y la naranja parecería vencida.
         self._first_seen: Dict[Tuple[str, int], float] = {}
+        # Lo mismo en reloj monotónico: referencia del "instante de la foto" para el servo
+        self._first_seen_mono: Dict[Tuple[str, int], float] = {}
+
+    def _photo_reference_time(self, key: Tuple[str, int], paths: Sequence[Path]) -> float:
+        """
+        Instante (time.monotonic) en que se tomó la primera foto de la naranja.
+
+        Se usa la fecha de escritura de la foto más antigua (E1 la escribe recién capturada),
+        porque el servicio puede ver la naranja tarde si estaba calificando otra. Si esa fecha
+        es muy anterior a cuando el servicio vio la naranja (copias con scp -p, rsync -a...),
+        no es confiable y se usa el momento en que se vio.
+        """
+        seen = self._first_seen_mono.get(key, time.monotonic())
+        try:
+            oldest = min(p.stat().st_mtime for p in paths)
+        except (OSError, ValueError):
+            return seen
+        ref = time.monotonic() - max(0.0, time.time() - oldest)
+        if ref < seen - MAX_PHOTO_MTIME_SKEW_SEC:
+            return seen
+        return min(ref, seen)
 
     def _send_to_e5(self, payload: Dict[str, Any], id_lote, id_fruta, predicted_class, confidence) -> None:
         """Arma el mensaje v3 y lo envía a E5 (en segundo plano si e5_async=True)."""
@@ -404,6 +430,14 @@ class StationListener:
                     flush=True,
                 )
 
+    def _evaluate_servo(self, photo_time: float, predicted_class: str, confidence: float) -> Dict[str, Any]:
+        """Pasa la calificación al servo; si trabaja con retardo desde la foto, le da el instante."""
+        if getattr(self.deflector, "uses_reference_time", False):
+            return self.deflector.evaluate_prediction(
+                predicted_class=predicted_class, confidence=confidence, reference_time=photo_time,
+            )
+        return self.deflector.evaluate_prediction(predicted_class=predicted_class, confidence=confidence)
+
     def process_pending_oranges(self) -> List[Dict[str, Any]]:
         """
         Califica las naranjas listas en la bandeja de fotos:
@@ -416,20 +450,26 @@ class StationListener:
         """
         results: List[Dict[str, Any]] = []
         now = time.time()
+        now_mono = time.monotonic()
         pending = self.communicator.list_pending_oranges()
 
         # Olvidar naranjas que ya no están en la bandeja (procesadas o retiradas)
         for key in list(self._first_seen):
             if key not in pending:
                 del self._first_seen[key]
+        for key in list(self._first_seen_mono):
+            if key not in pending:
+                del self._first_seen_mono[key]
 
         for (uid, orange_number), paths in pending.items():
             first_seen = self._first_seen.setdefault((uid, orange_number), now)
+            self._first_seen_mono.setdefault((uid, orange_number), now_mono)
             timed_out = (now - first_seen) >= self.photo_timeout_sec
             if len(paths) < self.expected_photos and not timed_out:
                 continue
 
             t_cycle_start = time.perf_counter()
+            photo_time = self._photo_reference_time((uid, orange_number), paths)
             frames, names, read_latency_ms = self.communicator.read_photos(paths)
             if len(frames) < len(paths) and not timed_out:
                 continue  # Alguna foto aún no es legible; reintentar en el próximo ciclo
@@ -470,7 +510,8 @@ class StationListener:
             if "error" not in payload:
                 # Reaccionar una sola vez por naranja usando la calificación final promediada
                 if self.deflector is not None:
-                    payload["servo_action"] = self.deflector.evaluate_prediction(
+                    payload["servo_action"] = self._evaluate_servo(
+                        photo_time,
                         predicted_class=orange_res["predicted_class"],
                         confidence=orange_res["confidence"],
                     )
@@ -479,6 +520,7 @@ class StationListener:
                     orange_res["predicted_class"], orange_res["confidence"],
                 )
             self._first_seen.pop((uid, orange_number), None)
+            self._first_seen_mono.pop((uid, orange_number), None)
             self.processed_count += 1
             results.append(payload)
 
@@ -490,6 +532,7 @@ class StationListener:
             return None
 
         t_cycle_start = time.perf_counter()
+        photo_time = time.monotonic()
         manifest = self.communicator.read_manifest_in_station2()
 
         # 1. Leer frame directamente de memoria RAM (/dev/shm)
@@ -528,7 +571,8 @@ class StationListener:
         self.communicator.write_result_from_station2(result_payload)
         self.processed_count += 1
         if self.deflector is not None:
-            result_payload["servo_action"] = self.deflector.evaluate_prediction(
+            result_payload["servo_action"] = self._evaluate_servo(
+                photo_time,
                 predicted_class=pred_res["predicted_class"],
                 confidence=pred_res["confidence"],
             )
@@ -716,6 +760,7 @@ def main():
     parser.add_argument("--e5-timeout", type=float, default=3.0, help="Timeout HTTP hacia E5 (s)")
     parser.add_argument("--e5-retries", type=int, default=3, help="Reintentos ante error de red hacia E5")
     add_servo_cli_args(parser, enabled_by_default=True)
+    add_timing_cli_args(parser)
     args = parser.parse_args()
 
     if args.benchmark:
@@ -745,6 +790,8 @@ def main():
     )
 
     deflector = build_deflector_from_args(args, enabled_by_default=True)
+    # Con --retardo-foto (o PHOTO_DELAY_ENABLED=1) el servo se mueve PHOTO_DELAY_SEC después de la foto
+    deflector = build_timed_deflector(args, deflector)
 
     listener = StationListener(
         predictor=predictor,

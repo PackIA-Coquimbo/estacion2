@@ -25,8 +25,8 @@ except ImportError:
 
 
 DEFAULT_SERVO_PIN = 18
-DEFAULT_REST_ANGLE = 0.0
-DEFAULT_REJECT_ANGLE = 45.0
+DEFAULT_REST_ANGLE = 180.0
+DEFAULT_REJECT_ANGLE = 100.0
 DEFAULT_HOLD_SEC = 1.2
 DEFAULT_SETTLE_SEC = 0.45
 DEFAULT_MIN_PULSE_WIDTH = 0.0005  # 0.5 ms (MG996R 0°)
@@ -263,6 +263,20 @@ class DeflectorController:
 
     def trigger_reject(self, hold_sec: Optional[float] = None) -> None:
         """Activa o extiende de forma asíncrona la posición de descarte."""
+        self._trigger_now(hold_sec)
+
+    def strike(self, hold_sec: Optional[float] = None) -> None:
+        """Golpe inmediato: va al ángulo de descarte `hold_sec` segundos y vuelve a reposo."""
+        self._log("GOLPE a fruta no apta")
+        self._trigger_now(hold_sec)
+
+    def block(self, hold_sec: Optional[float] = None) -> None:
+        """Barrera: se cruza en diagonal `hold_sec` segundos (se extiende si llega otra) y vuelve."""
+        self._log("BARRERA en diagonal: desviando fruta no apta")
+        self._trigger_now(hold_sec)
+
+    def _trigger_now(self, hold_sec: Optional[float] = None) -> None:
+        """Activa o extiende de forma asíncrona la posición de descarte."""
         duration = self.config.hold_sec if hold_sec is None else max(0.1, float(hold_sec))
         with self._cond:
             if self._stop_requested:
@@ -324,7 +338,7 @@ class DeflectorController:
     def test_cycle(self) -> None:
         """Ejecuta un ciclo completo síncrono de prueba de la barrera."""
         self._log("Iniciando ciclo de prueba de barrera...")
-        self.trigger_reject()
+        self._trigger_now()
         self.wait_idle(timeout=self.config.hold_sec + self.config.settle_sec + 2.0)
         self._log("Ciclo de prueba completado.")
 

@@ -170,3 +170,38 @@ def test_start_listening_once_processes_one_orange(tmp_path):
 
     assert listener.processed_count == 1
     assert (listener.communicator.results_dir / "abc-7.json").exists()
+
+
+class _RecordingDeflector:
+    uses_reference_time = True
+
+    def __init__(self):
+        self.calls = []
+
+    def evaluate_prediction(self, predicted_class, confidence=1.0, reference_time=None):
+        self.calls.append((predicted_class, reference_time))
+        return {"triggered": predicted_class == "mal_estado"}
+
+    def close(self):
+        pass
+
+
+def test_servo_gets_photo_time_not_grading_time(tmp_path):
+    listener = make_listener(tmp_path)
+    listener.deflector = _RecordingDeflector()
+    listener.communicator.send_orange_photos_from_station1("7712323", 1, [DARK, DARK, DARK])
+    listener.process_pending_oranges()
+    (cls, ref), = listener.deflector.calls
+    assert cls == "mal_estado"
+    assert ref is not None and ref <= time.monotonic()
+
+
+def test_servo_ignores_old_copied_photo_dates(tmp_path):
+    listener = make_listener(tmp_path)
+    listener.deflector = _RecordingDeflector()
+    listener.communicator.send_orange_photos_from_station1("7712323", 1, [DARK, DARK, DARK])
+    age_files(listener.communicator.inbox_dir, 3600)  # copia que conserva una fecha vieja
+    before = time.monotonic()
+    listener.process_pending_oranges()
+    (_, ref), = listener.deflector.calls
+    assert ref >= before  # se usa cuando el servicio la vio, no la fecha de hace 1 h

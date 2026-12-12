@@ -47,6 +47,10 @@ for pkg in libgl1 libglib2.0-0t64 libglib2.0-0; do
     apt-get install -y "$pkg" 2>/dev/null || true
 done
 apt-get install -y python3-picamera2 2>/dev/null || true
+# Servomotor MG996R (barrera deflectora): gpiozero + backend lgpio (único compatible con Pi 5).
+# Se instalan por apt (no pip) porque lgpio por pip requiere compilar contra liblgpio;
+# el venv usa --system-site-packages y los ve igual.
+apt-get install -y python3-gpiozero python3-lgpio
 
 # ---------------------------------------------------------------- 2. Python
 echo -e "\n${GREEN}[2/5] Entorno virtual $VENV_DIR ...${NC}"
@@ -56,6 +60,12 @@ fi
 sudo -u "$APP_USER" "$VENV_DIR/bin/pip" install --no-cache-dir -r "$PROJECT_ROOT/requirements-pi.txt"
 sudo -u "$APP_USER" "$VENV_DIR/bin/python" -c \
     "import onnxruntime, numpy, cv2; print('  onnxruntime', onnxruntime.__version__, '| numpy', numpy.__version__, '| opencv', cv2.__version__)"
+# Sin gpiozero/lgpio el servo cae en modo simulación en silencio: fallar aquí en vez de en la línea.
+if ! sudo -u "$APP_USER" "$VENV_DIR/bin/python" -c "import gpiozero, lgpio"; then
+    echo -e "${RED}[ERROR] gpiozero/lgpio no se pueden importar desde $VENV_DIR: el servomotor no funcionaría.${NC}"
+    exit 1
+fi
+echo "  gpiozero + lgpio OK (servomotor MG996R)"
 
 if [ ! -f "$PROJECT_ROOT/weights/orange_model.onnx" ]; then
     echo -e "${RED}[ERROR] Falta weights/orange_model.onnx${NC}"
@@ -90,6 +100,8 @@ else
 fi
 systemctl daemon-reload
 usermod -aG video "$APP_USER" || true
+# Acceso a /dev/gpiochip* para el servomotor sin root
+usermod -aG gpio "$APP_USER" || true
 systemctl enable estacion2.service
 systemctl restart estacion2.service
 
