@@ -39,6 +39,7 @@ from src.servo_deflector import (
     build_deflector_from_args,
 )
 from src.servo_timing import add_timing_cli_args, build_timed_deflector
+from src.servo_sensor import add_sensor_cli_args, build_sensor_deflector
 from src.inf_erence.oranges import (
     EXPECTED_PHOTOS_PER_ORANGE,
     build_orange_payload,
@@ -761,6 +762,7 @@ def main():
     parser.add_argument("--e5-retries", type=int, default=3, help="Reintentos ante error de red hacia E5")
     add_servo_cli_args(parser, enabled_by_default=True)
     add_timing_cli_args(parser)
+    add_sensor_cli_args(parser)
     args = parser.parse_args()
 
     if args.benchmark:
@@ -790,8 +792,15 @@ def main():
     )
 
     deflector = build_deflector_from_args(args, enabled_by_default=True)
-    # Con --retardo-foto (o PHOTO_DELAY_ENABLED=1) el servo se mueve PHOTO_DELAY_SEC después de la foto
-    deflector = build_timed_deflector(args, deflector)
+    # Con --sensor (o SENSOR_ENABLED=1) la mala se descarta cuando el HC-SR04 ve pasar la fruta de
+    # adelante. Si no, con --retardo-foto (o PHOTO_DELAY_ENABLED=1) PHOTO_DELAY_SEC después de la foto.
+    gated = build_sensor_deflector(args, deflector)
+    if gated is not None:
+        if getattr(args, "retardo_foto", False):
+            print("[SERVO-SENSOR] --sensor activo: se ignora --retardo-foto.", flush=True)
+        deflector = gated
+    else:
+        deflector = build_timed_deflector(args, deflector)
 
     listener = StationListener(
         predictor=predictor,

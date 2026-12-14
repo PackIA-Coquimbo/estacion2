@@ -270,19 +270,23 @@ class DeflectorController:
         self._log("GOLPE a fruta no apta")
         self._trigger_now(hold_sec)
 
-    def block(self, hold_sec: Optional[float] = None) -> None:
-        """Barrera: se cruza en diagonal `hold_sec` segundos (se extiende si llega otra) y vuelve."""
+    def block(self, hold_sec: Optional[float] = None, replace: bool = False) -> None:
+        """
+        Barrera: se cruza en diagonal `hold_sec` segundos (se extiende si llega otra) y vuelve.
+        Con `replace=True` el plazo queda en exactamente `hold_sec` desde ahora, aunque acorte
+        uno anterior más largo (lo usa el sensor para soltar una barrera mantenida en cadena).
+        """
         self._log("BARRERA en diagonal: desviando fruta no apta")
-        self._trigger_now(hold_sec)
+        self._trigger_now(hold_sec, replace=replace)
 
-    def _trigger_now(self, hold_sec: Optional[float] = None) -> None:
+    def _trigger_now(self, hold_sec: Optional[float] = None, replace: bool = False) -> None:
         """Activa o extiende de forma asíncrona la posición de descarte."""
         duration = self.config.hold_sec if hold_sec is None else max(0.1, float(hold_sec))
         with self._cond:
             if self._stop_requested:
                 return
             new_deadline = time.monotonic() + duration
-            if self._reject_until is None or new_deadline > self._reject_until:
+            if replace or self._reject_until is None or new_deadline > self._reject_until:
                 self._reject_until = new_deadline
             self._busy = True
             self.trigger_count += 1
