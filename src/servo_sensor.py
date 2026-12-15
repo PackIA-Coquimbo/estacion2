@@ -18,7 +18,12 @@ Dos (o más) malas seguidas:
     barrera NO vuelve a reposo: queda cruzada hasta que pase la primera mala (y así en cadena).
     Recién con la última mala de la racha corre el tiempo normal `barrier_sec` y vuelve a reposo.
     Como seguridad, una barrera en cadena no queda cerrada más de `chain_max_sec`.
-  - Modo golpe: un golpe por cada mala, cada uno después de pasar la fruta de adelante.
+  - Modo golpe: un golpe por cada mala, cada uno después de pasar la fruta de adelante. Si la
+    paleta sigue extendida por el golpe anterior, retrocede a reposo y vuelve a golpear.
+
+Modo golpe (configuración de planta): `action_delay_sec` (1 s) después de la pasada, la paleta
+salta de reposo (180°) al ángulo de descarte (90°) de una vez, empujando la fruta; queda ahí
+`hit_sec` (2 s) y vuelve a reposo.
 
 Si una mala espera más de `timeout_sec` sin que el sensor vea pasar nada (sensor tapado,
 desconectado, cinta detenida...), se descarta igual y se avisa en el log.
@@ -55,6 +60,8 @@ DEFAULT_TIMEOUT_SEC = 60.0     # una mala que espera más que esto se descarta i
 DEFAULT_CHAIN_MAX_SEC = 15.0   # máximo que la barrera queda cerrada esperando la siguiente mala
 DEFAULT_POLL_SEC = 0.05
 DEFAULT_EXIT_READINGS = 2      # lecturas seguidas fuera de rango para dar la fruta por pasada
+DEFAULT_MOTION_CM = 3.0        # cuánto más cerca que el fondo debe estar algo para contar como fruta
+DEFAULT_SETTLE_SEC = 2.0       # segundos quieto para que una lectura pase a ser el fondo estático
 EVENTS = ("salida", "entrada")
 
 
@@ -140,23 +147,75 @@ class SimulatedSensor:
 
 class PassDetector:
     """
-    Convierte lecturas de distancia en eventos "pasó una fruta".
-    Una fruta está presente mientras la distancia cae en [min_cm, max_cm]; se da por pasada
-    tras `exit_readings` lecturas seguidas fuera de rango (evita contar una fruta dos veces
-    por una lectura perdida).
+    Convierte lecturas de distancia en eventos "pasó una fruta", detectando sólo MOVIMIENTO.
+
+    El detector aprende el fondo estático (lo que el sensor ve cuando nada se mueve: la pared
+    opuesta, un soporte, o "nada" si no hay eco en el rango). Una lectura que se mantiene estable
+    `settle_sec` segundos pasa a ser el fondo. Hay fruta sólo cuando la lectura queda al menos
+    `motion_cm` más cerca que ese fondo, así un objeto quieto frente al sensor nunca cuenta.
+    Si algo se detiene frente al sensor, tras `settle_sec` se absorbe como fondo (sin contar
+    pasada). Mientras el fondo no se ha aprendido (al arrancar) no se detecta nada.
+
+    Sólo se consideran lecturas en [min_cm, max_cm]; las demás equivalen a "nada al frente".
+    Se da por pasada tras `exit_readings` lecturas seguidas sin fruta (evita contar una fruta dos
+    veces por una lectura perdida).
     """
 
+    FAR = float("inf")  # "nada al frente": sin eco o fuera de [min_cm, max_cm]
+
     def __init__(self, min_cm: float, max_cm: float, event: str = DEFAULT_EVENT,
-                 exit_readings: int = DEFAULT_EXIT_READINGS):
+                 exit_readings: int = DEFAULT_EXIT_READINGS,
+                 motion_cm: float = DEFAULT_MOTION_CM, settle_sec: float = DEFAULT_SETTLE_SEC,
+                 clock: Callable[[], float] = time.monotonic):
         self.min_cm, self.max_cm = min_cm, max_cm
         self.event = event
         self.exit_readings = max(1, int(exit_readings))
+        self.motion_cm = max(0.5, float(motion_cm))
+        self.settle_sec = max(0.0, float(settle_sec))
+        self._clock = clock
         self.present = False
+        self.baseline: Optional[float] = None   # fondo aprendido (FAR = nada en rango)
         self._absent_streak = 0
+        self._stable_ref: Optional[float] = None
+        self._stable_since = 0.0
+        self._stable_vals: List[float] = []
 
-    def update(self, distance_cm: Optional[float]) -> bool:
+    def _value(self, distance_cm: Optional[float]) -> float:
+        if distance_cm is None or not (self.min_cm <= distance_cm <= self.max_cm):
+            return self.FAR
+        return float(distance_cm)
+
+    def _similar(self, a: float, b: float) -> bool:
+        if a == self.FAR or b == self.FAR:
+            return a == b
+        return abs(a - b) <= self.motion_cm / 2
+
+    def _learn(self, value: float, now: float) -> bool:
+        """Acumula lecturas estables; True si el fondo se (re)aprendió en esta lectura."""
+        if self._stable_ref is None or not self._similar(value, self._stable_ref):
+            self._stable_ref, self._stable_since, self._stable_vals = value, now, [value]
+        else:
+            self._stable_vals.append(value)
+            if len(self._stable_vals) > 200:
+                self._stable_vals = self._stable_vals[-200:]
+        if now - self._stable_since < self.settle_sec:
+            return False
+        new = self.FAR if value == self.FAR else statistics.median(self._stable_vals)
+        changed = self.baseline is None or not self._similar(new, self.baseline)
+        self.baseline = new
+        return changed
+
+    def update(self, distance_cm: Optional[float], now: Optional[float] = None) -> bool:
         """Procesa una lectura; True si en esta lectura se completó una pasada."""
-        near = distance_cm is not None and self.min_cm <= distance_cm <= self.max_cm
+        now = self._clock() if now is None else now
+        value = self._value(distance_cm)
+        if self._learn(value, now) and self.present:
+            # Lo que estaba "presente" se quedó quieto: es parte del fondo, no una pasada
+            self.present = False
+            self._absent_streak = 0
+            return False
+        near = (self.baseline is not None and value != self.FAR
+                and value <= self.baseline - self.motion_cm)
         if near:
             self._absent_streak = 0
             if not self.present:
@@ -404,7 +463,15 @@ def add_sensor_cli_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--sensor-min-cm", type=float, default=_env_float("SENSOR_MIN_CM", DEFAULT_MIN_CM),
                        help=f"Distancia mínima en que se considera fruta (por defecto {DEFAULT_MIN_CM})")
     group.add_argument("--sensor-max-cm", type=float, default=_env_float("SENSOR_MAX_CM", DEFAULT_MAX_CM),
-                       help=f"Distancia máxima en que se considera fruta; menor que el fondo (por defecto {DEFAULT_MAX_CM})")
+                       help=f"Distancia máxima en que se considera fruta (por defecto {DEFAULT_MAX_CM})")
+    group.add_argument("--sensor-movimiento-cm", type=float,
+                       default=_env_float("SENSOR_MOTION_CM", DEFAULT_MOTION_CM),
+                       help="Cuánto más cerca que el fondo estático debe estar algo para contar como fruta "
+                            f"(por defecto {DEFAULT_MOTION_CM})")
+    group.add_argument("--sensor-reposo-seg", type=float,
+                       default=_env_float("SENSOR_SETTLE_SEC", DEFAULT_SETTLE_SEC),
+                       help="Segundos que una lectura debe quedar quieta para tomarla como fondo "
+                            f"(por defecto {DEFAULT_SETTLE_SEC}); debe ser mayor que lo que tarda una fruta en pasar")
     group.add_argument("--sensor-pasadas", type=int, default=_env_int("SENSOR_PASSES", DEFAULT_PASSES),
                        help=f"Frutas que deben pasar por el sensor antes de descartar la mala (por defecto {DEFAULT_PASSES})")
     group.add_argument("--sensor-evento", choices=EVENTS,
@@ -419,6 +486,14 @@ def add_sensor_cli_args(parser: argparse.ArgumentParser) -> None:
                        default=_env_float("SENSOR_CHAIN_MAX_SEC", DEFAULT_CHAIN_MAX_SEC),
                        help="Con malas seguidas, máximo de segundos que la barrera queda cerrada esperando "
                             f"la siguiente (por defecto {DEFAULT_CHAIN_MAX_SEC:.0f})")
+
+
+def build_pass_detector(args: argparse.Namespace) -> PassDetector:
+    return PassDetector(
+        args.sensor_min_cm, args.sensor_max_cm, event=args.sensor_evento,
+        motion_cm=getattr(args, "sensor_movimiento_cm", DEFAULT_MOTION_CM),
+        settle_sec=getattr(args, "sensor_reposo_seg", DEFAULT_SETTLE_SEC),
+    )
 
 
 def build_sensor_deflector(args: argparse.Namespace, deflector: Optional[DeflectorController],
@@ -448,12 +523,14 @@ def build_sensor_deflector(args: argparse.Namespace, deflector: Optional[Deflect
             chain_max_sec=max(1.0, args.sensor_cadena_max),
         ),
         sensor=sensor,
-        detector=PassDetector(args.sensor_min_cm, args.sensor_max_cm, event=args.sensor_evento),
+        detector=build_pass_detector(args),
         verbose=verbose,
     )
     if verbose:
         print(f"[SERVO-SENSOR] Descarte tras {args.sensor_pasadas} fruta(s) por el sensor "
               f"(TRIG GPIO{args.sensor_trig}, ECHO GPIO{args.sensor_echo}, "
-              f"rango {args.sensor_min_cm:.0f}-{args.sensor_max_cm:.0f} cm, evento {args.sensor_evento}, "
-              f"modo {getattr(args, 'servo_mode', 'barrera')}).", flush=True)
+              f"rango {args.sensor_min_cm:.0f}-{args.sensor_max_cm:.0f} cm, sólo movimiento "
+              f"(>= {args.sensor_movimiento_cm:.1f} cm sobre el fondo, fondo tras {args.sensor_reposo_seg:.1f}s quieto), "
+              f"evento {args.sensor_evento}, "
+              f"modo {getattr(args, 'servo_mode', 'barrera')}, retardo {args.sensor_retardo:.2f}s).", flush=True)
     return gated

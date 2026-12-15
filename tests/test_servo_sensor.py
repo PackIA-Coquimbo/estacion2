@@ -96,6 +96,44 @@ class TestSensorGated(unittest.TestCase):
         finally:
             gated.close()
 
+    def test_golpe_waits_delay_then_holds_and_returns(self):
+        backend = SimulatedServoBackend(pin=18)
+        cfg = ServoConfig(rest_angle=180.0, reject_angle=90.0, settle_sec=0.05)
+        ctrl = DeflectorController(config=cfg, backend=backend, center_on_init=False, verbose=False)
+        gated = SensorGatedDeflector(
+            ctrl, SensorConfig(mode="golpe", hit_sec=0.3, action_delay_sec=0.2), verbose=False)
+        try:
+            gated.evaluate_prediction("mal_estado", 0.9)
+            gated.on_pass()
+            time.sleep(0.1)
+            self.assertEqual(moves(backend, 90.0), 0)      # aún dentro del retardo
+            time.sleep(0.2)
+            self.assertEqual(moves(backend, 90.0), 1)      # golpe directo 180 -> 90
+            self.assertEqual(backend.angle, 90.0)
+            time.sleep(0.15)
+            self.assertEqual(backend.angle, 90.0)          # sigue extendido durante hit_sec
+            time.sleep(0.3)
+            self.assertEqual(moves(backend, 180.0), 1)     # volvió a reposo
+            self.assertEqual(backend.history[-1][0], "detach")
+        finally:
+            gated.close()
+
+    def test_strike_while_extended_retracts_and_hits_again(self):
+        backend = SimulatedServoBackend(pin=18)
+        cfg = ServoConfig(rest_angle=180.0, reject_angle=90.0, settle_sec=0.05, retract_sec=0.05)
+        ctrl = DeflectorController(config=cfg, backend=backend, center_on_init=False, verbose=False)
+        try:
+            ctrl.strike(0.5)
+            time.sleep(0.1)
+            ctrl.strike(0.3)                               # 2ª mala con la paleta aún en 90°
+            time.sleep(0.15)
+            angles = [a for ev, a in backend.history if ev == "angle"]
+            self.assertEqual(angles, [90.0, 180.0, 90.0])  # retrocede y golpea de nuevo
+            self.assertTrue(ctrl.wait_idle(2.0))
+            self.assertEqual([a for ev, a in backend.history if ev == "angle"][-1], 180.0)
+        finally:
+            ctrl.close()
+
     def test_bad_good_bad(self):
         backend, gated = make(barrier=0.15)
         try:
@@ -127,17 +165,45 @@ class TestSensorGated(unittest.TestCase):
 
 
 class TestPassDetector(unittest.TestCase):
+    @staticmethod
+    def feed(d, seq, t0=0.0, dt=0.1):
+        """Alimenta lecturas cada `dt` s a partir de `t0`; devuelve los eventos."""
+        return [d.update(x, now=t0 + i * dt) for i, x in enumerate(seq)]
+
     def test_counts_on_exit_and_ignores_single_dropout(self):
-        d = PassDetector(10, 25, event="salida", exit_readings=2)
-        seq = [None, 40, 15, 16, None, 15, 14, 40, 40, 40]
-        events = [d.update(x) for x in seq]
+        d = PassDetector(10, 25, event="salida", exit_readings=2, settle_sec=1.0)
+        seq = [None] * 11 + [None, 40, 15, 16, None, 15, 14, 40, 40, 40]
+        events = self.feed(d, seq)
         self.assertEqual(events.count(True), 1)
-        self.assertTrue(events[8])
+        self.assertTrue(events[11 + 8])
 
     def test_counts_on_entry(self):
-        d = PassDetector(10, 25, event="entrada")
-        events = [d.update(x) for x in [40, 15, 15, 40, 40, 18]]
-        self.assertEqual(events, [False, True, False, False, False, True])
+        d = PassDetector(10, 25, event="entrada", settle_sec=1.0)
+        events = self.feed(d, [40] * 12 + [15, 15, 40, 40, 18])
+        self.assertEqual(events[12:], [True, False, False, False, True])
+
+    def test_static_object_in_range_is_not_a_fruit(self):
+        d = PassDetector(10, 25, event="entrada", settle_sec=1.0)
+        events = self.feed(d, [20.0, 20.3, 19.8] * 30)
+        self.assertEqual(events.count(True), 0)
+        self.assertFalse(d.present)
+        self.assertAlmostEqual(d.baseline, 20.0, delta=0.5)
+
+    def test_detects_movement_in_front_of_static_object(self):
+        d = PassDetector(10, 25, event="salida", settle_sec=1.0, motion_cm=3)
+        seq = [20] * 15 + [14, 13, 14] + [20] * 3 + [19, 18] + [20] * 3
+        events = self.feed(d, seq)
+        self.assertEqual(events.count(True), 1)  # 19/18 no alcanzan los 3 cm de movimiento
+
+    def test_nothing_detected_before_background_learned(self):
+        d = PassDetector(10, 25, event="entrada", settle_sec=1.0)
+        self.assertEqual(self.feed(d, [15, 15, 15]), [False, False, False])
+
+    def test_object_that_stops_becomes_background_without_pass(self):
+        d = PassDetector(10, 25, event="salida", settle_sec=1.0)
+        events = self.feed(d, [None] * 12 + [15] * 15 + [None] * 15)
+        self.assertEqual(events.count(True), 0)
+        self.assertFalse(d.present)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ DEFAULT_REST_ANGLE = 180.0
 DEFAULT_REJECT_ANGLE = 100.0
 DEFAULT_HOLD_SEC = 1.2
 DEFAULT_SETTLE_SEC = 0.45
+DEFAULT_RETRACT_SEC = 0.3  # MG996R: ~0.2 s/60° -> tiempo para volver 90° a reposo antes de re-golpear
 DEFAULT_MIN_PULSE_WIDTH = 0.0005  # 0.5 ms (MG996R 0°)
 DEFAULT_MAX_PULSE_WIDTH = 0.0025  # 2.5 ms (MG996R 180°)
 DEFAULT_REJECT_CLASSES: Tuple[str, ...] = ("mal_estado",)
@@ -107,6 +108,7 @@ class ServoConfig:
     reject_angle: float = DEFAULT_REJECT_ANGLE
     hold_sec: float = DEFAULT_HOLD_SEC
     settle_sec: float = DEFAULT_SETTLE_SEC
+    retract_sec: float = DEFAULT_RETRACT_SEC
     min_pulse_width: float = DEFAULT_MIN_PULSE_WIDTH
     max_pulse_width: float = DEFAULT_MAX_PULSE_WIDTH
     reject_classes: Tuple[str, ...] = DEFAULT_REJECT_CLASSES
@@ -118,6 +120,7 @@ class ServoConfig:
         object.__setattr__(self, "reject_angle", _clamp_angle(self.reject_angle))
         object.__setattr__(self, "hold_sec", max(0.1, float(self.hold_sec)))
         object.__setattr__(self, "settle_sec", max(0.05, float(self.settle_sec)))
+        object.__setattr__(self, "retract_sec", max(0.05, float(self.retract_sec)))
         object.__setattr__(self, "min_confidence", max(0.0, min(1.0, float(self.min_confidence))))
 
 
@@ -147,6 +150,8 @@ class DeflectorController:
         self._reject_until: Optional[float] = None
         self._is_rejecting = False
         self._busy = False
+        # Golpe pedido mientras la paleta ya está extendida: hay que retroceder y volver a golpear
+        self._restrike_hold: Optional[float] = None
         self.trigger_count = 0
 
         if center_on_init:
@@ -236,26 +241,43 @@ class DeflectorController:
 
             # Esperar hasta que expire el tiempo de apertura (permite extensiones por ráfagas)
             while True:
+                restrike_hold: Optional[float] = None
                 with self._cond:
                     if self._stop_requested:
                         self._is_rejecting = False
                         self._reject_until = None
+                        self._restrike_hold = None
                         self._busy = False
                         self._cond.notify_all()
                         return
-                    deadline = self._reject_until
-                    if deadline is None:
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._reject_until = None
-                        break
-                    self._cond.wait(timeout=remaining)
+                    if self._restrike_hold is not None:
+                        restrike_hold, self._restrike_hold = self._restrike_hold, None
+                    else:
+                        deadline = self._reject_until
+                        if deadline is None:
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self._reject_until = None
+                            break
+                        self._cond.wait(timeout=remaining)
+                        continue
+
+                # Llegó otro golpe con la paleta extendida: retroceder y golpear de nuevo
+                self._move_to(self.config.rest_angle, label="RETROCESO PARA NUEVO GOLPE")
+                time.sleep(self.config.retract_sec)
+                self._move_to(self.config.reject_angle, label="GOLPE (NO APTA)")
+                with self._cond:
+                    self._reject_until = time.monotonic() + restrike_hold
 
             # Volver a posición neutra (paso libre)
             self._move_to(self.config.rest_angle, label="REPOSO (APTA)")
             with self._cond:
                 self._is_rejecting = False
+                if self._restrike_hold is not None:
+                    # El golpe llegó justo mientras volvía: ya está en reposo, golpea en el próximo ciclo
+                    self._reject_until = time.monotonic() + self._restrike_hold
+                    self._restrike_hold = None
                 # Esperar asentamiento antes de soltar PWM, pero abortar espera si llega nuevo rechazo
                 self._cond.wait(timeout=self.config.settle_sec)
                 if self._reject_until is None and not self._stop_requested:
@@ -266,9 +288,23 @@ class DeflectorController:
         self._trigger_now(hold_sec)
 
     def strike(self, hold_sec: Optional[float] = None) -> None:
-        """Golpe inmediato: va al ángulo de descarte `hold_sec` segundos y vuelve a reposo."""
+        """
+        Golpe inmediato: salta del reposo al ángulo de descarte, se queda `hold_sec` segundos y
+        vuelve a reposo. Si la paleta ya estaba extendida (otra mala hace poco), retrocede a reposo
+        y vuelve a golpear, para que la nueva fruta reciba un golpe y no choque con la paleta quieta.
+        """
         self._log("GOLPE a fruta no apta")
-        self._trigger_now(hold_sec)
+        duration = self.config.hold_sec if hold_sec is None else max(0.1, float(hold_sec))
+        with self._cond:
+            if self._stop_requested:
+                return
+            if self._is_rejecting:
+                self._restrike_hold = duration
+                self._busy = True
+                self.trigger_count += 1
+                self._cond.notify_all()
+                return
+        self._trigger_now(duration, replace=True)
 
     def block(self, hold_sec: Optional[float] = None, replace: bool = False) -> None:
         """
@@ -332,7 +368,8 @@ class DeflectorController:
         """Espera a que la barrera complete su ciclo y vuelva a reposo."""
         expire = time.monotonic() + timeout
         with self._cond:
-            while self._busy or self._reject_until is not None or self._is_rejecting:
+            while (self._busy or self._reject_until is not None or self._is_rejecting
+                   or self._restrike_hold is not None):
                 remaining = expire - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -352,6 +389,7 @@ class DeflectorController:
             was_rejecting = self._is_rejecting or self._reject_until is not None
             self._stop_requested = True
             self._reject_until = None
+            self._restrike_hold = None
             self._cond.notify_all()
 
         if self._worker.is_alive():
@@ -452,6 +490,13 @@ def add_servo_cli_args(
         help=f"Segundos que mantiene abierta la barrera de descarte (por defecto {DEFAULT_HOLD_SEC}s)",
     )
     group.add_argument(
+        "--servo-retract-sec",
+        type=float,
+        default=_env_float("SERVO_RETRACT_SEC", DEFAULT_RETRACT_SEC),
+        help="En modo golpe, segundos para retroceder a reposo antes de volver a golpear "
+             f"cuando llegan malas seguidas (por defecto {DEFAULT_RETRACT_SEC}s)",
+    )
+    group.add_argument(
         "--servo-min-conf",
         type=float,
         default=_env_float("SERVO_MIN_CONF", 0.0),
@@ -482,6 +527,7 @@ def build_deflector_from_args(
         rest_angle=args.servo_rest_angle,
         reject_angle=args.servo_reject_angle,
         hold_sec=args.servo_hold_sec,
+        retract_sec=getattr(args, "servo_retract_sec", DEFAULT_RETRACT_SEC),
         min_confidence=args.servo_min_conf,
         dry_run=bool(getattr(args, "servo_dry_run", False)),
     )

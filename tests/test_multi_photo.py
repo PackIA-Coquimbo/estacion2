@@ -152,20 +152,20 @@ def test_predict_orange_averages_three_photos():
     assert res["photos_agree"] is False
 
 
-def test_expected_photos_default_is_three():
-    assert EXPECTED_PHOTOS_PER_ORANGE == 3
+def test_expected_photos_default_is_two():
+    assert EXPECTED_PHOTOS_PER_ORANGE == 2
 
 
-def test_classify_oranges_three_photos_default(tmp_path):
+def test_classify_oranges_two_photos_default(tmp_path):
     cv2 = pytest.importorskip("cv2")
-    predictor = make_stub_predictor({10: [0.8, 0.1, 0.1], 20: [0.6, 0.3, 0.1], 30: [0.1, 0.2, 0.7]})
-    for photo, value in [(1, 10), (2, 20), (3, 30)]:
+    predictor = make_stub_predictor({10: [0.8, 0.1, 0.1], 30: [0.1, 0.2, 0.7]})
+    for photo, value in [(1, 10), (2, 30)]:
         cv2.imwrite(str(tmp_path / f"7712323-1.{photo}.png"), np.full((8, 8, 3), value, np.uint8))
 
     (res,) = classify_oranges(predictor, sorted(tmp_path.iterdir()))
 
-    assert res["photos_count"] == 3 and res["expected_photos"] == 3 and res["complete"] is True
-    # Promedio daría buen_estado (0.5), pero la foto 3 tiene P(mal_estado)=0.7 > 0.5
+    assert res["photos_count"] == 2 and res["expected_photos"] == 2 and res["complete"] is True
+    # Promedio daría buen_estado (0.45), pero la foto 2 tiene P(mal_estado)=0.7 > 0.5
     assert res["predicted_class"] == "mal_estado"
     assert res["confidence_percent"] == pytest.approx(70.0)
     assert res["decision_rule"] == "foto_mala"

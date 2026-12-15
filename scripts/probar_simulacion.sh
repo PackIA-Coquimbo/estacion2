@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Prueba de la Estación 2 con las fotos de la carpeta simulacion/:
-# califica cada naranja con el promedio de sus 3 fotos y acciona el servo MG996R
+# califica cada naranja con el promedio de sus 2 fotos y acciona el servo MG996R
 # si sale en mal estado.
 #
 # Uso:  bash scripts/probar_simulacion.sh                  # servo real

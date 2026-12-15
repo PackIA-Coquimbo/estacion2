@@ -47,6 +47,7 @@ from src.inf_erence.oranges import (
     group_photos_by_orange,
     make_orange_id,
 )
+from src.e5_images import E5ImageError, E5ImageSource
 from src.e5_client import (
     DEFAULT_E5_BASE_URL,
     E5AsyncSender,
@@ -367,8 +368,15 @@ class StationListener:
         e5_client: Optional[E5Client] = None,
         e5_async: bool = False,
         deflector: Optional[DeflectorController] = None,
+        e5_images: Optional[E5ImageSource] = None,
+        e5_images_poll_sec: float = 0.5,
     ):
         self.predictor = predictor
+        # Fotos tomadas desde E5 (GET /api/v1/imagenes-e1) en lugar de/además de /dev/shm
+        self.e5_images = e5_images
+        self.e5_images_poll_sec = e5_images_poll_sec
+        self._e5_images_next_poll = 0.0
+        self._e5_images_error_logged = False
         self.e5_client = e5_client if (e5_client is not None and e5_client.enabled) else None
         self.e5_sender = E5AsyncSender(self.e5_client) if (self.e5_client and e5_async) else None
         self.communicator = StationCommunicator(shm_dir=shm_dir)
@@ -527,6 +535,89 @@ class StationListener:
 
         return results
 
+    def process_e5_oranges(self) -> List[Dict[str, Any]]:
+        """
+        Toma las fotos más recientes de E5 (máx. 2 por naranja), califica cada naranja nueva
+        igual que las de /dev/shm y pasa el resultado al servo (con sensor: espera la pasada).
+        """
+        if self.e5_images is None:
+            return []
+        now = time.monotonic()
+        if now < self._e5_images_next_poll:
+            return []
+        self._e5_images_next_poll = now + self.e5_images_poll_sec
+
+        try:
+            ready = self.e5_images.poll_ready()
+        except E5ImageError as err:
+            if not self._e5_images_error_logged:
+                print(f"[E5-IMG WARN] No se pudo consultar imágenes en E5: {err}", flush=True)
+                self._e5_images_error_logged = True
+            return []
+        if self._e5_images_error_logged:
+            print("[E5-IMG] Conexión con E5 recuperada.", flush=True)
+            self._e5_images_error_logged = False
+
+        results: List[Dict[str, Any]] = []
+        for fruit in ready:
+            t_cycle_start = time.perf_counter()
+            id_lote, id_fruta = fruit["id_lote"], fruit["id_fruta"]
+            frames: List[np.ndarray] = []
+            names: List[str] = []
+            for meta in fruit["images"]:
+                try:
+                    frame = self.e5_images.download_image(meta)
+                except E5ImageError as err:
+                    print(f"[E5-IMG WARN] fruta={id_fruta}: no se pudo bajar {meta.get('id_imagen')}: {err}",
+                          flush=True)
+                    continue
+                if frame is not None:
+                    frames.append(frame)
+                    names.append(str(meta.get("id_imagen")))
+            download_ms = (time.perf_counter() - t_cycle_start) * 1000.0
+            uid = id_lote or "E5"
+
+            if not frames:
+                payload: Dict[str, Any] = {
+                    "station_id": 2,
+                    "timestamp": round(time.time(), 3),
+                    "source": "e5",
+                    "id_lote": id_lote,
+                    "id_fruta": id_fruta,
+                    "orange_id": id_fruta,
+                    "error": "Ninguna foto de la naranja pudo descargarse/decodificarse desde E5.",
+                    "photos_count": 0,
+                    "expected_photos": self.e5_images.max_photos,
+                    "complete": False,
+                }
+            else:
+                orange_res = self.predictor.predict_orange(frames, photo_names=names)
+                payload = build_orange_payload(uid, 0, orange_res, self.e5_images.max_photos)
+                payload["source"] = "e5"
+                payload["orange_id"] = id_fruta
+                payload["latency_download_e5_ms"] = round(download_ms, 2)
+                payload["latency_total_ms"] = round((time.perf_counter() - t_cycle_start) * 1000.0, 2)
+                payload.update(map_prediction_to_e2_datos(
+                    predicted_class=orange_res["predicted_class"],
+                    confidence=orange_res["confidence"],
+                ))
+                payload["timestamp_iso"] = utc_timestamp_iso()
+                payload["id_lote"] = id_lote
+                payload["id_fruta"] = id_fruta
+                if self.deflector is not None:
+                    payload["servo_action"] = self._evaluate_servo(
+                        fruit["photo_time"],
+                        predicted_class=orange_res["predicted_class"],
+                        confidence=orange_res["confidence"],
+                    )
+                self._send_to_e5(
+                    payload, id_lote, id_fruta,
+                    orange_res["predicted_class"], orange_res["confidence"],
+                )
+            self.processed_count += 1
+            results.append(payload)
+        return results
+
     def process_pending_event(self) -> Optional[Dict[str, Any]]:
         """Procesa un evento pendiente si el archivo trigger existe."""
         if not self.communicator.trigger_path.exists():
@@ -594,6 +685,9 @@ class StationListener:
               f"({self.expected_photos} fotos/naranja, espera máx. {self.photo_timeout_sec:.1f}s)")
         print(f"Resultados por naranja:        {self.communicator.results_dir}")
         print(f"Envío a E5:                    {self.e5_client.ingest_url if self.e5_client else 'DESACTIVADO'}")
+        if self.e5_images is not None:
+            print(f"Fotos desde E5:                {self.e5_images.base_url}/api/v1/imagenes-e1 "
+                  f"(máx. {self.e5_images.max_photos} fotos/naranja, cada {self.e5_images_poll_sec:.1f}s)")
         print("Estado: Esperando señales de captura desde Estación 1...")
         print("=" * 70)
 
@@ -612,7 +706,7 @@ class StationListener:
                         f"Total: {result['latency_total_ms']:.2f}ms"
                     )
 
-                for orange in self.process_pending_oranges():
+                for orange in self.process_pending_oranges() + self.process_e5_oranges():
                     handled = True
                     if "error" in orange:
                         print(f"[NARANJA {orange['orange_id']}] ERROR: {orange['error']}")
@@ -623,7 +717,9 @@ class StationListener:
                         f"({orange['confidence_percent']:5.1f}%) | "
                         f"Fotos: {orange['photos_count']}/{orange['expected_photos']}"
                         f"{'' if orange['photos_agree'] else ' (no coinciden)'} | "
-                        f"Total: {orange['latency_total_ms']:.2f}ms",
+                        f"Total: {orange['latency_total_ms']:.2f}ms"
+                        f"{' | E5' if orange.get('source') == 'e5' else ''}"
+                        f"{' | Servo: ' + str(orange['servo_action'].get('action')) if orange.get('servo_action') else ''}",
                         flush=True,
                     )
 
@@ -743,7 +839,7 @@ def main():
         "--expected-photos",
         type=int,
         default=EXPECTED_PHOTOS_PER_ORANGE,
-        help="Fotos esperadas por naranja antes de calificarla (por defecto 3)",
+        help="Fotos esperadas por naranja antes de calificarla (por defecto 2)",
     )
     parser.add_argument(
         "--photo-timeout",
@@ -760,6 +856,31 @@ def main():
     parser.add_argument("--no-e5", action="store_true", help="No enviar resultados a Estación 5")
     parser.add_argument("--e5-timeout", type=float, default=3.0, help="Timeout HTTP hacia E5 (s)")
     parser.add_argument("--e5-retries", type=int, default=3, help="Reintentos ante error de red hacia E5")
+    parser.add_argument(
+        "--fotos-e5",
+        action="store_true",
+        default=os.environ.get("E5_IMAGES_ENABLED", "0") == "1",
+        help="Tomar las fotos de cada naranja desde E5 (GET /api/v1/imagenes-e1). También E5_IMAGES_ENABLED=1",
+    )
+    parser.add_argument(
+        "--fotos-e5-max",
+        type=int,
+        default=int(os.environ.get("E5_IMAGES_MAX_PHOTOS", "2")),
+        help="Máximo de fotos por naranja tomadas desde E5 (por defecto 2, las más recientes)",
+    )
+    parser.add_argument(
+        "--fotos-e5-intervalo",
+        type=float,
+        default=float(os.environ.get("E5_IMAGES_POLL_SEC", "0.5")),
+        help="Segundos entre consultas de imágenes a E5",
+    )
+    parser.add_argument(
+        "--fotos-e5-ultima",
+        action="store_true",
+        default=os.environ.get("E5_IMAGES_INCLUDE_LATEST", "0") == "1",
+        help="Al arrancar, calificar también la naranja más reciente que ya estaba en E5 "
+             "(si no, sólo las que lleguen después de arrancar)",
+    )
     add_servo_cli_args(parser, enabled_by_default=True)
     add_timing_cli_args(parser)
     add_sensor_cli_args(parser)
@@ -815,6 +936,14 @@ def main():
         ),
         e5_async=True,
         deflector=deflector,
+        e5_images=E5ImageSource(
+            base_url=args.e5_url,
+            timeout_sec=args.e5_timeout,
+            max_photos=args.fotos_e5_max,
+            photo_timeout_sec=args.photo_timeout,
+            include_latest_on_start=args.fotos_e5_ultima,
+        ) if args.fotos_e5 else None,
+        e5_images_poll_sec=args.fotos_e5_intervalo,
     )
 
     max_events = 1 if args.once else None
