@@ -32,6 +32,26 @@ DEFECTS_MAP: Dict[str, List[str]] = {
 }
 
 
+# Acciones del servo que sacan la naranja de la cinta (inmediata, con sensor o con retardo)
+DISCARD_ACTIONS = frozenset({"reject", "waiting_sensor", "scheduled_hit", "scheduled_barrier"})
+
+
+def was_discarded(servo_action: Optional[Dict[str, Any]]) -> bool:
+    """
+    True si el servo decidió sacar la naranja de la cinta (`datos.descartada` de E5).
+
+    Con sensor o retardo el golpe ocurre después del envío: se informa la decisión, y si la
+    naranja igual llega a E3, E5 genera una alerta. En simulación la naranja sigue en la cinta.
+    """
+    if not servo_action:
+        return False
+    return (
+        servo_action.get("triggered") is True
+        and servo_action.get("action") in DISCARD_ACTIONS
+        and not servo_action.get("simulated", False)
+    )
+
+
 def utc_timestamp_iso() -> str:
     """Retorna el timestamp actual en formato ISO 8601 UTC con zona horaria ('Z')."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -85,22 +105,29 @@ def build_e2_payload(
     confidence_percent: Optional[float] = None,
     defects: Optional[List[str]] = None,
     timestamp: Optional[str] = None,
+    discarded: bool = False,
 ) -> Dict[str, Any]:
-    """Construye el mensaje completo de ingesta E2 conforme al contrato v3 de E5."""
+    """
+    Construye el mensaje completo de ingesta E2 conforme al contrato v3 de E5.
+    `discarded` se envía como `datos.descartada`: el servo de E2 saca la naranja de la cinta.
+    """
     if not id_lote or not id_fruta:
         raise ValueError("id_lote e id_fruta son obligatorios para construir el payload v3 de E2.")
+
+    datos = map_prediction_to_e2_datos(
+        predicted_class=predicted_class,
+        confidence=confidence,
+        confidence_percent=confidence_percent,
+        defects=defects,
+    )
+    datos["descartada"] = bool(discarded)  # E5 exige un booleano JSON
 
     return {
         "id_lote": str(id_lote),
         "id_fruta": str(id_fruta),
         "estacion": "E2",
         "timestamp": timestamp or utc_timestamp_iso(),
-        "datos": map_prediction_to_e2_datos(
-            predicted_class=predicted_class,
-            confidence=confidence,
-            confidence_percent=confidence_percent,
-            defects=defects,
-        ),
+        "datos": datos,
     }
 
 

@@ -30,6 +30,7 @@ from src.e5_client import (
     E5Client,
     build_e2_payload,
     map_prediction_to_e2_datos,
+    was_discarded,
 )
 
 
@@ -129,6 +130,7 @@ class TestE5Integration(unittest.TestCase):
         self.assertEqual(payload["datos"]["calidad_visual"], "alta")
         self.assertEqual(payload["datos"]["confianza_visual"], 0.92)
         self.assertEqual(payload["datos"]["defectos_detectados"], [])
+        self.assertIs(payload["datos"]["descartada"], False)
 
     def test_e5_client_201_and_idempotent_retry_on_timeout(self):
         server = _start_mock_server()
@@ -257,6 +259,63 @@ class TestE5Integration(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_was_discarded_rules(self):
+        for action in ("reject", "waiting_sensor", "scheduled_hit", "scheduled_barrier"):
+            servo = {"triggered": True, "action": action, "simulated": False}
+            self.assertIs(was_discarded(servo), True, action)
+            self.assertIs(was_discarded({**servo, "simulated": True}), False, action)
+        self.assertIs(was_discarded({"triggered": True, "action": "closed", "simulated": False}), False)
+        for action in ("accept", "ignored_low_conf"):
+            self.assertIs(was_discarded({"triggered": False, "action": action, "simulated": False}), False)
+        self.assertIs(was_discarded(None), False)
+
+    def test_listener_reports_discarded_orange_to_e5(self):
+        """Con el descarte por sensor real: la mala va con descartada=true y la buena con false."""
+        try:
+            import numpy as np
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV/NumPy no disponibles en este entorno")
+
+        from src.inference import DEFAULT_CLASSES, QualityPredictor
+        from src.servo_deflector import DeflectorController, ServoConfig, SimulatedServoBackend
+        from src.servo_sensor import SensorGatedDeflector
+        from src.station_listener import StationListener
+
+        predictor = QualityPredictor.__new__(QualityPredictor)
+        predictor.class_names = DEFAULT_CLASSES
+        frame = np.zeros((48, 64, 3), dtype=np.uint8)
+        config = ServoConfig(settle_sec=0.05, min_confidence=0.6)
+        # (clase, confianza, servo simulado) -> descartada
+        cases = [
+            ("buen_estado", 0.9, False, False),
+            ("mal_estado", 0.9, False, True),
+            ("mal_estado", 0.5, False, False),  # bajo SERVO_MIN_CONF: sigue en la cinta
+            ("mal_estado", 0.9, True, False),
+        ]
+        for cls, conf, simulated, expected in cases:
+            with self.subTest(cls=cls, conf=conf, simulated=simulated), tempfile.TemporaryDirectory() as tmpdir:
+                probs = np.full(len(DEFAULT_CLASSES), (1 - conf) / 2, np.float32)
+                probs[list(DEFAULT_CLASSES).index(cls)] = conf
+                predictor._infer_probs = lambda _frame, p=probs: (p, 1.0, 2.0)
+                server = _start_mock_server()
+                servo = DeflectorController(config, backend=SimulatedServoBackend(18), verbose=False)
+                servo.is_simulated = simulated
+                deflector = SensorGatedDeflector(servo, verbose=False)
+                try:
+                    client = E5Client(base_url=f"http://127.0.0.1:{server.server_address[1]}", max_retries=0)
+                    listener = StationListener(
+                        predictor=predictor, shm_dir=tmpdir, e5_client=client, deflector=deflector,
+                    )
+                    listener.communicator.send_orange_photos_from_station1("77", 1, [frame, frame, frame])
+                    listener.process_pending_oranges()
+                    sent = json.loads(_MockE5Handler.received_bodies[-1])
+                    self.assertIs(sent["datos"]["descartada"], expected)
+                finally:
+                    deflector.close()
+                    server.shutdown()
+                    server.server_close()
 
 
 if __name__ == "__main__":

@@ -55,6 +55,7 @@ from src.e5_client import (
     build_e2_payload,
     map_prediction_to_e2_datos,
     utc_timestamp_iso,
+    was_discarded,
 )
 
 # Tiempo máximo (s) que se espera la(s) foto(s) faltante(s) de una naranja antes de
@@ -425,6 +426,7 @@ class StationListener:
             predicted_class=predicted_class,
             confidence=confidence,
             timestamp=payload.get("timestamp_iso"),
+            discarded=was_discarded(payload.get("servo_action")),
         )
         if self.e5_sender is not None:
             self.e5_sender.submit(e5_payload)

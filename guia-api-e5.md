@@ -57,10 +57,15 @@ mandarina `M-0001` del lote `LOTE-2026-11-A`.
   "datos": {
     "calidad_visual": "alta",
     "confianza_visual": 0.92,
-    "defectos_detectados": []
+    "defectos_detectados": [],
+    "descartada": false
   }
 }
 ```
+
+`descartada` (booleano, opcional) es `true` cuando el servo de E2 saca la naranja
+de la cinta: E5 la cierra como rechazo. Requiere una E5 con ese campo en su
+contrato; una versión anterior responde `422`.
 
 ```json
 {

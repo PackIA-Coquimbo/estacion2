@@ -62,6 +62,7 @@ from src.e5_client import (
     E5Client,
     build_e2_payload,
     map_prediction_to_e2_datos,
+    was_discarded,
 )
 from src.servo_deflector import (
     DeflectorController,
@@ -370,6 +371,7 @@ def main():
                         id_fruta=res["id_fruta"],
                         predicted_class=res["predicted_class"],
                         confidence=conf,
+                        discarded=was_discarded(res.get("servo_action")),
                     )
                     res["e5_sync"] = E5Client(base_url=args.e5_url).send_e2_ingest(e5_payload)
                     if not args.json:
